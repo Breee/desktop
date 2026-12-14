@@ -14,4 +14,3 @@ pub(crate) mod watcher;
 
 pub use config::PodmanComputeConfig;
 pub use driver::PodmanComputeDriver;
-pub use grpc::ComputeDriverService;
