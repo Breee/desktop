@@ -12,11 +12,10 @@
 # hundreds of files simultaneously, exceeding macOS's default soft limit of
 # 256. The raised limit propagates to the Cargo children the caller spawns.
 #
-# The limit is read from OPENSHELL_BUILD_NOFILE_LIMIT (default 8192), honoring
-# the legacy OPENSHELL_VM_BUILD_NOFILE_LIMIT for back-compat. This is a no-op
-# on Linux, so it must be safe to call unconditionally.
+# The limit is read from OPENSHELL_BUILD_NOFILE_LIMIT (default 8192). This is a
+# no-op on Linux, so it must be safe to call unconditionally.
 ensure_build_nofile_limit() {
-    local desired="${OPENSHELL_BUILD_NOFILE_LIMIT:-${OPENSHELL_VM_BUILD_NOFILE_LIMIT:-8192}}"
+    local desired="${OPENSHELL_BUILD_NOFILE_LIMIT:-8192}"
     local minimum=1024
     local current=""
     local hard=""

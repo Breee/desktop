@@ -15,11 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       openshell-rev:
-        description: ai-openshell/openshell commit that provides tmachine, the gateway, the conformance suite and the test runner (the driver suites still build against the pinned testkit)
-        required: false
-        type: string
-      openshell-test-inputs:
-        description: ai-openshell/openshell commit whose published test-inputs bundle (ghcr) to reuse
+        description: ai-openshell/openshell commit that provides tmachine, the gateway, the conformance suite and the test runner, and whose published test-inputs bundle (ghcr) the lanes reuse (the driver suites and the openshelld builds keep the pinned commit)
         required: false
         type: string
 
@@ -37,8 +33,8 @@ jobs:
   # The OpenShell commit the lanes test against is the one the drivers build against: the `rev` of
   # the OpenShell git dependencies in Cargo.toml, which hack/openshell-rev.sh reads (and ci.yml
   # checks is the same in every workspace and lockfile). A manual run can override the commit that
-  # provides tmachine, the gateway and the conformance suite, and the commit whose published
-  # test-inputs bundle (ghcr.io/ai-openshell/openshell/test-inputs:<sha>) is reused. The bundle holds
+  # provides tmachine, the gateway and the conformance suite, and whose published test-inputs
+  # bundle (ghcr.io/ai-openshell/openshell/test-inputs:<sha>) is reused. The bundle holds
   # tmachine inputs, the gateway binary and the prebuilt openshell-conformance; it is published
   # for OpenShell's Release Dev runs on main and for Branch E2E runs, and does not expire.
   # The script checks the pins before it prints one, so this job fails on a disagreement even
@@ -51,7 +47,6 @@ jobs:
       contents: read
     outputs:
       rev: ${{ steps.pin.outputs.rev }}
-      test-inputs: ${{ steps.pin.outputs.test-inputs }}
       pinned: ${{ steps.pin.outputs.pinned }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,25 +57,19 @@ jobs:
         id: pin
         env:
           REV_OVERRIDE: ${{ inputs.openshell-rev }}
-          TEST_INPUTS_OVERRIDE: ${{ inputs.openshell-test-inputs }}
         run: |
           set -euo pipefail
           pinned=$(./hack/openshell-rev.sh)
           # One commit for the checkout, the gateway, the test program and the bundle: the
           # conformance exclusions and the nextest profile must come from the commit the bundle was
-          # built at. Either override sets both; two different ones are rejected.
-          if [ -n "$REV_OVERRIDE" ] && [ -n "$TEST_INPUTS_OVERRIDE" ] && [ "$REV_OVERRIDE" != "$TEST_INPUTS_OVERRIDE" ]; then
-            echo "::error::openshell-rev (${REV_OVERRIDE}) and openshell-test-inputs (${TEST_INPUTS_OVERRIDE}) differ; the inputs must be built at the commit that provides the suite." >&2
-            exit 1
-          fi
-          effective="${REV_OVERRIDE:-${TEST_INPUTS_OVERRIDE:-$pinned}}"
+          # built at.
+          effective="${REV_OVERRIDE:-$pinned}"
           # The binaries openshelld embeds are built against the pinned crates, so they always come
           # from the pinned commit, whatever the overrides say: the guest and the host supervisor
           # in openshelld must be the same version.
           {
             echo "pinned=${pinned}"
             echo "rev=${effective}"
-            echo "test-inputs=${effective}"
           } >> "$GITHUB_OUTPUT"
 
   # The VM guest init, embedded in the VM driver; separate so the builds below can start from it.
@@ -105,7 +94,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/build-binaries-linux.yml
     with:
-      openshell-test-inputs: ${{ needs.pin.outputs.pinned }}
+      openshell-rev: ${{ needs.pin.outputs.pinned }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       OPENSHELL_ARTIFACTS_TOKEN: ${{ secrets.OPENSHELL_ARTIFACTS_TOKEN }}
@@ -119,7 +108,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/build-binaries-macos.yml
     with:
-      openshell-test-inputs: ${{ needs.pin.outputs.pinned }}
+      openshell-rev: ${{ needs.pin.outputs.pinned }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       OPENSHELL_ARTIFACTS_TOKEN: ${{ secrets.OPENSHELL_ARTIFACTS_TOKEN }}
@@ -146,7 +135,7 @@ jobs:
       - name: Download OpenShell's test inputs
         uses: ./.github/actions/pull-test-inputs
         with:
-          test-inputs: ${{ needs.pin.outputs.test-inputs }}
+          test-inputs: ${{ needs.pin.outputs.rev }}
           token: ${{ secrets.OPENSHELL_ARTIFACTS_TOKEN || github.token }}
           directory: ${{ runner.temp }}/openshell-test-inputs
 
@@ -279,7 +268,6 @@ jobs:
     uses: ./.github/workflows/conformance-vm.yml
     with:
       openshell-rev: ${{ needs.pin.outputs.rev }}
-      openshell-test-inputs: ${{ needs.pin.outputs.test-inputs }}
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       OPENSHELL_ARTIFACTS_TOKEN: ${{ secrets.OPENSHELL_ARTIFACTS_TOKEN }}

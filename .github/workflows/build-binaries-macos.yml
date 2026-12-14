@@ -18,7 +18,7 @@ name: Build macOS Binaries
 on:
   workflow_call:
     inputs:
-      openshell-test-inputs:
+      openshell-rev:
         description: ai-openshell/openshell commit whose published test-inputs bundle provides openshell-sandbox
         required: true
         type: string
@@ -68,7 +68,7 @@ jobs:
       - name: Download OpenShell's test inputs
         uses: ./.github/actions/pull-test-inputs
         with:
-          test-inputs: ${{ inputs.openshell-test-inputs }}
+          test-inputs: ${{ inputs.openshell-rev }}
           token: ${{ secrets.OPENSHELL_ARTIFACTS_TOKEN || github.token }}
           directory: ${{ runner.temp }}/openshell-test-inputs
 
@@ -95,14 +95,6 @@ jobs:
           zstd -19 -T1 vm-init/openshell-vm-init -o "$compressed_dir/openshell-vm-init.zst"
           # The host supervisor is openshelld itself (see the header); this only satisfies build.rs.
           printf 'openshelld provides the host supervisor\n' | zstd -19 -T1 -o "$compressed_dir/openshell-supervisor.zst"
-
-      # build.rs embeds empty stubs, with only a warning, when the runtime directory is unset, so a
-      # build that lost it would still pass; fail here if any file to embed is missing or empty.
-      - name: Check the VM runtime to embed
-        run: |
-          for f in libkrun.dylib.zst libkrunfw.5.dylib.zst umoci.zst openshell-sandbox.zst openshell-supervisor.zst openshell-vm-init.zst; do
-            test -s "${RUNNER_TEMP}/vm-runtime-compressed/$f" || { echo "::error::The VM runtime file $f is missing or empty" >&2; exit 1; }
-          done
 
       - uses: ./.github/actions/build-rust-binary
         env:

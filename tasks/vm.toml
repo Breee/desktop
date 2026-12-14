@@ -6,11 +6,8 @@
 # Workflow:
 #   mise run vm:setup          # one-time: download pre-built runtime (~30s)
 #   mise run vm:supervisor     # build the bundled sandbox supervisor
-#   mise run gateway:vm        # start openshell-gateway with the VM driver
-#                              # (defined in tasks/gateway.toml)
 #
-# See tasks/gateway.toml for `gateway:vm`,
-# crates/openshell-driver-vm/README.md for the VM driver workflow.
+# See crates/openshell-driver-vm/README.md for the VM driver workflow.
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Main Commands
@@ -23,7 +20,3 @@ run = "tasks/scripts/vm/vm-setup.sh"
 ["vm:supervisor"]
 description = "Build the bundled openshell-sandbox supervisor for openshell-driver-vm"
 run = "tasks/scripts/vm/build-supervisor-bundle.sh"
-
-# tasks/scripts/vm/smoke-orphan-cleanup.sh is deliberately not registered as a task: it kills
-# gateways and VM drivers by name and needs a real `openshell` CLI, which this repository does not
-# provide. Register it once it tracks and tears down only its own processes.

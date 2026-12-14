@@ -10,8 +10,8 @@
 #
 # Inputs (environment):
 #   OPENSHELLD_BIN                openshelld built with the VM driver, which is the gateway
-#   OPENSHELL_CLI_BIN             OpenShell's openshell CLI
-#   OPENSHELL_CONFORMANCE_BIN     OpenShell's prebuilt openshell-conformance program
+#   BUNDLE                        OpenShell's pulled test-inputs bundle: the CLI and the prebuilt
+#                                 openshell-conformance program come from it
 #   OPENSHELL_DIR                 a checkout of ai-openshell/openshell at the commit of the inputs; its
 #                                 e2e/support/conformance.sh runs the suite
 #   RESULTS_DIR                   where the JUnit report goes
@@ -20,9 +20,13 @@
 
 set -euo pipefail
 
-: "${OPENSHELLD_BIN:?}" "${OPENSHELL_CLI_BIN:?}"
-: "${OPENSHELL_CONFORMANCE_BIN:?}" "${OPENSHELL_DIR:?}" "${RESULTS_DIR:?}"
+: "${OPENSHELLD_BIN:?}" "${BUNDLE:?}" "${OPENSHELL_DIR:?}" "${RESULTS_DIR:?}"
 : "${VM_SUITE_VARIANT:?}" "${VM_SUITE_ARCHIVE:?}"
+# The layout of the bundle, in one place.
+OPENSHELL_CLI_BIN="${BUNDLE}/tmachine-inputs/binaries/x86_64-unknown-linux-musl/openshell"
+OPENSHELL_CONFORMANCE_BIN="${BUNDLE}/conformance/openshell-conformance-x86_64-unknown-linux-musl/openshell-conformance"
+chmod +x "$OPENSHELLD_BIN" "$OPENSHELL_CLI_BIN" "$OPENSHELL_CONFORMANCE_BIN"
+"$OPENSHELL_CONFORMANCE_BIN" list > /dev/null
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
 suite_dir="${repo_root}/tests/suites/drivers/vm"
