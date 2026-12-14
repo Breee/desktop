@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroI64, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use openshell_core::{AppArmorProfile, ImagePullPolicy};
 
@@ -72,13 +72,7 @@ pub struct PodmanComputeConfig {
     pub host_gateway_ip: String,
     /// Container stop timeout in seconds (SIGTERM → SIGKILL).
     pub stop_timeout_secs: u32,
-    /// OCI image containing the statically linked `openshell-sandbox` binary.
-    /// The driver extracts the binary from this image into a verified host
-    /// cache and mounts it read-only into each sandbox container.
-    pub sandbox_runtime_image: String,
-    /// Optional host path to the `openshell-sandbox` binary. When set, the
-    /// driver copies this file into its cache at startup and mounts the copy
-    /// instead of extracting the binary from `sandbox_runtime_image`.
+    /// Required host path to the static Linux `openshell-sandbox` binary.
     pub sandbox_bin_path: Option<PathBuf>,
     /// OCI image containing the dynamically linked `openshell-supervisor` binary.
     pub supervisor_image: String,
@@ -346,8 +340,16 @@ impl PodmanComputeConfig {
         self.validate_userns_mappings()
     }
 
-    /// Apply the `--sandbox-bin-path` flag or `OPENSHELL_SANDBOX_BIN_PATH`. It
-    /// wins over the table, like the image overrides.
+    /// Resolve the required binary after applying flag and environment overrides.
+    pub fn required_sandbox_bin_path(&self) -> Result<&Path, String> {
+        self.sandbox_bin_path.as_deref().ok_or_else(|| {
+            "sandbox_bin_path is required: set it in [openshell.drivers.podman], pass \
+             --sandbox-bin-path, or set OPENSHELL_SANDBOX_BIN_PATH"
+                .to_string()
+        })
+    }
+
+    /// Apply the flag or `OPENSHELL_SANDBOX_BIN_PATH` over the table.
     pub fn override_sandbox_bin_path(&mut self, value: Option<PathBuf>) {
         if let Some(path) = value.filter(|path| !path.as_os_str().is_empty()) {
             self.sandbox_bin_path = Some(path);
@@ -627,7 +629,6 @@ impl Default for PodmanComputeConfig {
             network_name: DEFAULT_NETWORK_NAME.to_string(),
             host_gateway_ip: Self::default_host_gateway_ip(),
             stop_timeout_secs: DEFAULT_PODMAN_STOP_TIMEOUT_SECS,
-            sandbox_runtime_image: openshell_core::config::default_sandbox_runtime_image(),
             sandbox_bin_path: None,
             supervisor_image: openshell_core::config::default_supervisor_image(),
             guest_tls_ca: None,
@@ -666,7 +667,6 @@ impl std::fmt::Debug for PodmanComputeConfig {
             .field("network_name", &self.network_name)
             .field("host_gateway_ip", &self.host_gateway_ip)
             .field("stop_timeout_secs", &self.stop_timeout_secs)
-            .field("sandbox_runtime_image", &self.sandbox_runtime_image)
             .field("sandbox_bin_path", &self.sandbox_bin_path)
             .field("supervisor_image", &self.supervisor_image)
             .field("guest_tls_ca", &self.guest_tls_ca)

@@ -33,6 +33,7 @@ fn command(args: &[&str], table: &str, dir: &Path) -> Command {
     let mut command = Command::new(BIN);
     command
         .args(args)
+        .env_remove("OPENSHELL_SANDBOX_BIN_PATH")
         .env_remove("DOCKER_HOST")
         .stdin(std::fs::File::open(stdin).unwrap())
         .stdout(Stdio::piped())
@@ -174,12 +175,14 @@ async fn a_failed_configure_leaves_the_driver_running_for_a_retry() {
         .unwrap_err();
     assert_eq!(unsupported.code(), Code::FailedPrecondition);
 
-    // The fake Docker cannot describe itself, so construction fails here.
     let failed = client
         .configure(configure(PROTOCOL_VERSION))
         .await
         .unwrap_err();
-    assert_ne!(failed.code(), Code::Ok);
+    assert!(
+        failed.message().contains("sandbox_bin_path is required"),
+        "{failed}"
+    );
     assert!(serving.child.try_wait().unwrap().is_none());
 
     let retried = client
