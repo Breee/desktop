@@ -1,10 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! In-process registration of the desktop compute drivers.
+//! In-process registration of the desktop compute drivers over tonic gRPC.
 
 #[cfg(feature = "driver-docker")]
 mod docker;
+#[cfg(any(
+    feature = "driver-docker",
+    feature = "driver-podman",
+    feature = "driver-vm"
+))]
+mod in_process;
 #[cfg(feature = "driver-podman")]
 mod podman;
 #[cfg(feature = "driver-vm")]
