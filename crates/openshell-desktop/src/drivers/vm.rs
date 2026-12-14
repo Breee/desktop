@@ -44,7 +44,11 @@ fn detect(context: &DriverDetectionContext<'_>) -> DriverDetection {
         Ok(settings) => settings,
         Err(error) => return DriverDetection::InvalidConfig(error.to_string()),
     };
-    if let Err(reason) = validate_sandbox_bin_path(settings.sandbox_bin_path.as_deref()) {
+    check_availability(settings.sandbox_bin_path.as_deref())
+}
+
+fn check_availability(sandbox_bin_path: Option<&std::path::Path>) -> DriverDetection {
+    if let Err(reason) = validate_sandbox_bin_path(sandbox_bin_path) {
         return DriverDetection::Unavailable(reason);
     }
 
@@ -195,19 +199,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("openshell-sandbox");
         std::fs::write(&script, b"#!/bin/sh\n").unwrap();
-        let mut table = toml::map::Map::new();
-        table.insert(
-            "sandbox_bin_path".to_string(),
-            script.to_str().unwrap().into(),
-        );
 
-        let detection = detect(&DriverDetectionContext {
-            table: &table,
-            driver_dir: None,
-            gateway_log_level: "info",
-        });
-
-        let DriverDetection::Unavailable(reason) = detection else {
+        let DriverDetection::Unavailable(reason) = check_availability(Some(&script)) else {
             panic!("a non-ELF sandbox binary must make the driver unavailable");
         };
         assert!(reason.contains("sandbox_bin_path"), "{reason}");
