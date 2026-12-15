@@ -8,9 +8,10 @@ New VM generations initiate the control connection to host CID 2 over vsock.
 Libkrun forwards that guest connection to the supervisor's protected Unix
 socket; QEMU uses a host vsock listener on a per-guest port and checks the guest
 CID before TLS authentication. Existing protocol roles and authorization stay
-unchanged. Running legacy generations retain their original descriptors;
-newly booted generations require matching embedded runtime and supervisor
-binaries.
+unchanged. Running legacy generations retain their original descriptors.
+For new VMs, use an `openshell-sandbox` binary built for the guest architecture
+from the same OpenShell release or commit as the gateway and host supervisor.
+The driver checks the ELF header only and cannot detect a version mismatch.
 
 The driver embeds libkrun, libkrunfw, the guest OCI unpacker, and the custom kernel runtime. It does not embed the guest sandbox: `sandbox_bin_path` names the static Linux `openshell-sandbox` binary on the host, and the driver installs that file in every bootstrap root disk. Each sandbox boots from a cached immutable bootstrap ext4 root disk plus a per-sandbox writable overlay disk. When the requested sandbox image differs from the bootstrap image, the driver prepares a read-only image ext4 disk inside a bootstrap VM and mounts that unpacked rootfs as the sandbox lowerdir.
 
@@ -55,11 +56,16 @@ VM-specific RFC 0012 code under `src/isolation/` only chooses the vsock transpor
 
 ## Quick start (recommended)
 
+Set `OPENSHELL_SANDBOX_BIN_PATH` to the static Linux guest binary before
+starting the gateway. The Nix development shell supplies it when the sandbox
+revision matches the OpenShell pin.
+
 ```shell
+export OPENSHELL_SANDBOX_BIN_PATH=/path/to/openshell-sandbox
 mise run gateway:vm
 ```
 
-First run takes a few minutes while `mise run vm:setup` stages libkrun/libkrunfw/umoci and `mise run vm:supervisor` builds the portable Linux guest sandbox plus its small static guest-init helper. The development task also builds the native host supervisor. Subsequent runs are cached.
+`vm:setup` stages libkrun, libkrunfw and umoci. `vm:supervisor` bundles the static guest-init helper and native host supervisor. Supply the guest sandbox separately.
 
 By default `mise run gateway:vm`:
 
@@ -121,9 +127,9 @@ rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/openshell/gateways/vm-dev"
 If you want to drive the launch yourself instead of using `mise run gateway:vm` (i.e. `tasks/scripts/gateway-vm.sh`):
 
 ```shell
-# 1. Stage runtime artifacts + guest sandbox into target/vm-runtime-compressed/
+# 1. Stage runtime artifacts into target/vm-runtime-compressed/
 mise run vm:setup
-mise run vm:supervisor          # builds the Linux guest sandbox and static guest-init helper
+mise run vm:supervisor          # builds guest init and the native host supervisor
 
 # 2. Build gateway, native host supervisor, and driver
 OPENSHELL_VM_RUNTIME_COMPRESSED_DIR=$PWD/target/vm-runtime-compressed \
@@ -302,9 +308,9 @@ create TAP devices or install nftables/iptables rules.
 - macOS on Apple Silicon, or Linux on aarch64/x86_64 with KVM
 - Rust toolchain
 - e2fsprogs (`mke2fs` or `mkfs.ext4`, plus `debugfs`) for root and overlay disk image creation and QEMU environment injection
-- Guest-sandbox cross-compile toolchain (needed on macOS, and on Linux when host arch differs from the guest):
+- Guest-init cross-compile toolchain (needed on macOS, and on Linux when host arch differs from the guest):
   - Matching static guest target: `rustup target add aarch64-unknown-linux-musl` (or `x86_64-unknown-linux-musl` for an amd64 guest)
-  - `cargo install --locked cargo-zigbuild` and `brew install zig` (or distro equivalent). `vm:supervisor` cross-compiles the Linux guest `openshell-sandbox` and its matching `openshell-supervisor`.
+  - `cargo install --locked cargo-zigbuild` and `brew install zig` (or distro equivalent) to cross-compile `openshell-vm-init`.
 - [mise](https://mise.jdx.dev/) task runner
 - Docker or Podman socket on the local CLI/gateway host when building an image
   before `openshell sandbox create --from <image>`; the VM driver exports the

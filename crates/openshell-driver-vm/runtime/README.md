@@ -12,7 +12,10 @@ runtime/
 ```
 
 `openshell-driver-vm` embeds libkrun, libkrunfw, umoci for guest-side OCI image
-unpacking, and the portable capability-free `openshell-sandbox` role.
+unpacking, the host supervisor and the guest-init helper. Configure
+`sandbox_bin_path` separately with the host path to a static Linux
+`openshell-sandbox` built for the guest architecture from the same OpenShell
+release or commit as the gateway and supervisor.
 VMs do not attach a guest NIC. The boundary carries control, mediated network,
 and DNS streams over the authenticated vsock channel.
 
@@ -39,12 +42,15 @@ supervisor runs on the host.
 # Download the current pre-built runtime and stage compressed artifacts
 mise run vm:setup
 
-# Build the portable Linux guest sandbox and static guest-init helper
+# Bundle the native host supervisor and static Linux guest-init helper
 mise run vm:supervisor
 
-# Build the gateway, native host supervisor, and VM driver
+# Build the VM driver with the staged runtime
 OPENSHELL_VM_RUNTIME_COMPRESSED_DIR=$PWD/target/vm-runtime-compressed \
-  cargo build -p openshell-gateway -p openshell-supervisor -p openshell-driver-vm
+  cargo build -p openshell-driver-vm
+
+# Set this when launching the gateway outside the Nix development shell
+export OPENSHELL_SANDBOX_BIN_PATH=/path/to/openshell-sandbox
 ```
 
 Use `FROM_SOURCE=1 mise run vm:setup` to build the runtime from source instead

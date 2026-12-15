@@ -5,7 +5,7 @@
 #
 # Workflow:
 #   mise run vm:setup          # one-time: download pre-built runtime (~30s)
-#   mise run vm:supervisor     # build the bundled sandbox supervisor
+#   mise run vm:supervisor     # bundle the host supervisor and guest init
 #   mise run gateway:vm        # start openshell-gateway with the VM driver
 #                              # (defined in tasks/gateway.toml)
 #
@@ -21,7 +21,7 @@ description = "One-time setup: download (or build) the VM driver runtime"
 run = "tasks/scripts/vm/vm-setup.sh"
 
 ["vm:supervisor"]
-description = "Build the bundled openshell-sandbox supervisor for openshell-driver-vm"
+description = "Bundle the native host supervisor and static Linux guest init for openshell-driver-vm"
 run = "tasks/scripts/vm/build-supervisor-bundle.sh"
 
 ["vm:smoke:orphan-cleanup"]

@@ -250,7 +250,10 @@ openshell sandbox create \
 ## Sandbox binary and supervisor image
 
 Set `sandbox_bin_path` to the host path of the static Linux
-`openshell-sandbox` binary. The driver requires a readable ELF file.
+`openshell-sandbox` binary. Use the same OpenShell release or commit as
+the gateway and supervisor. The driver checks the ELF header only and
+cannot detect a version mismatch.
+
 `OPENSHELL_SANDBOX_BIN_PATH` overrides the table, and the standalone
 driver's `--sandbox-bin-path` flag takes precedence over both. Restart the
 driver after replacing the file.

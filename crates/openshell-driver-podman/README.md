@@ -94,13 +94,17 @@ Images must not prepopulate the reserved `/.openshell` hierarchy; this prevents
 image-controlled symlinks from aliasing private control state into user mounts.
 
 Set `sandbox_bin_path` to the host path of the static Linux
-`openshell-sandbox` binary. The driver requires a readable ELF file.
+`openshell-sandbox` binary. Use the same OpenShell release or commit as
+the gateway and supervisor. The driver checks the ELF header only and
+cannot detect a version mismatch.
+
 `OPENSHELL_SANDBOX_BIN_PATH` overrides the table, and the standalone
 driver's `--sandbox-bin-path` flag takes precedence over both. Restart the
 driver after replacing the file.
 
 At startup the driver copies the binary into
 `$XDG_DATA_HOME/openshell/podman-sandbox/`, keyed by its SHA-256.
+It replaces a cached copy if its contents differ from the configured file.
 Workloads mount that copy read-only so SELinux relabeling leaves the
 configured file untouched.
 
