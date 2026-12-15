@@ -439,7 +439,6 @@ pub fn shared_bootstrap_archives(
         ),
         provisioning_evidence,
         resource_claims,
-        preferred_member: String::new(),
         runtime_unix_socket: SHARED_SOCKET_MOUNT_PATH.to_string(),
         runtime_vsock_port: 0,
     };

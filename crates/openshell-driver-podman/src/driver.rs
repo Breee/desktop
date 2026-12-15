@@ -751,7 +751,9 @@ impl PodmanComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/podman",
                 openshell_core::VERSION,
-                [],
+                self.config.shared_supervisor_socket_dir.is_some().then(|| {
+                    openshell_core::extension_protocol::COMPUTE_SHARED_SUPERVISION.to_string()
+                }),
             )),
         })
     }

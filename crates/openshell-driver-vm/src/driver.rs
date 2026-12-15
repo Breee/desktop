@@ -1595,7 +1595,9 @@ impl VmDriver {
             openshell_core::extension_protocol::ExtensionFamily::Compute,
             "openshell/vm",
             openshell_core::VERSION,
-            [],
+            self.shared_supervisor_socket_path.is_some().then(|| {
+                openshell_core::extension_protocol::COMPUTE_SHARED_SUPERVISION.to_string()
+            }),
         );
         extension
             .required_capabilities
@@ -2382,7 +2384,6 @@ impl VmDriver {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
-                preferred_member: String::new(),
                 runtime_unix_socket: String::new(),
                 runtime_vsock_port: VM_CONTROL_PORT,
             };
@@ -5165,12 +5166,11 @@ impl VmDriver {
                 }
                 match process.child.try_wait() {
                     Ok(Some(status)) => Ok(Some(("VM", status))),
-                    Ok(None) => match process.supervisor.as_mut() {
-                        Some(supervisor) => supervisor
+                    Ok(None) => process.supervisor.as_mut().map_or(Ok(None), |supervisor| {
+                        supervisor
                             .try_wait()
-                            .map(|status| status.map(|status| ("host supervisor", status))),
-                        None => Ok(None),
-                    },
+                            .map(|status| status.map(|status| ("host supervisor", status)))
+                    }),
                     Err(error) => Err(error),
                 }
             };

@@ -762,7 +762,7 @@ fn backend_setup(
                 "--boundary-launch-file is only valid for a registered external backend"
             ));
         }
-        return Ok(Box::new(OpenShellBackendSetup));
+        return Ok(Box::new(OpenShellBackendSetup::default()));
     }
     if !registrations
         .backends

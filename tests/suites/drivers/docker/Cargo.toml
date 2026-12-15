@@ -18,7 +18,7 @@ path = "tests/lifecycle.rs"
 harness = false
 
 [dependencies]
-container-engine-support = { git = "https://github.com/ai-openshell/openshell", rev = "74da43de3189e5fd8792ec3c41437b52bf59e9a6" }
-openshell-testkit = { git = "https://github.com/ai-openshell/openshell", rev = "74da43de3189e5fd8792ec3c41437b52bf59e9a6" }
+container-engine-support = { git = "https://github.com/ai-openshell/openshell", rev = "173ec461814c0b95336ca08b93e210caf775c7e7" }
+openshell-testkit = { git = "https://github.com/ai-openshell/openshell", rev = "173ec461814c0b95336ca08b93e210caf775c7e7" }
 
 [workspace]

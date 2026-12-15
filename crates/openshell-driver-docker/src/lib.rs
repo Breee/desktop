@@ -1159,14 +1159,18 @@ impl DockerComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/docker",
                 openshell_core::VERSION,
-                if self.config.workspace_storage == workspace::Storage::Persistent {
-                    vec![
-                        openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
-                            .to_string(),
-                    ]
-                } else {
-                    Vec::new()
-                },
+                [
+                    (self.config.workspace_storage == workspace::Storage::Persistent).then_some(
+                        openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION,
+                    ),
+                    self.config
+                        .shared_supervisor_socket_dir
+                        .is_some()
+                        .then_some(openshell_core::extension_protocol::COMPUTE_SHARED_SUPERVISION),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::to_string),
             )),
         }
     }
@@ -5161,7 +5165,6 @@ fn build_docker_shared_runtime_response(
             resolved_identity: Some(proto_workload_identity(workload_identity)),
             provisioning_evidence,
             resource_claims,
-            preferred_member: String::new(),
             runtime_unix_socket: BOUNDARY_SHARED_SOCKET_MOUNT_PATH.to_string(),
             runtime_vsock_port: 0,
         },
