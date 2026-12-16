@@ -14,6 +14,15 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 use openshell_bootstrap::pki::{PkiBundle, generate_pki};
 use openshell_core::config::DEFAULT_GATEWAY_NAME;
 use openshell_core::paths::{create_dir_restricted, set_file_owner_only};
+use tracing::warn;
+use x509_parser::extensions::GeneralName;
+
+/// The name the drivers give a sandbox for the machine the gateway runs on. The Docker and VM
+/// drivers connect back to the gateway through it, and the supervisor verifies the server
+/// certificate against it, so the certificate has to cover it. `OpenShell`'s default server names
+/// (`openshell_bootstrap::pki::DEFAULT_SERVER_SANS`) cover `host.docker.internal` and
+/// `host.containers.internal` but not this one.
+const HOST_GATEWAY_ALIAS: &str = "host.openshell.internal";
 
 struct LocalPkiPaths {
     dir: PathBuf,
@@ -85,13 +94,23 @@ fn ensure_local_pki_in(dir: &Path, gateway_name: &str, store_cli_bundle: bool) -
         .filter(|path| path.is_file())
         .count();
 
-    if present != 0 {
-        // Either all 8 files are already present (normal restart) or the state
-        // is partial — leave partial-state error reporting to openshell-server.
+    if present == paths.all_files().len() {
+        // A normal restart, unless the bundle was generated before the certificate covered the
+        // gateway alias: sandboxes would then fail to verify the gateway. Only a certificate
+        // that parses and lacks the name is replaced; anything else is left as it is.
+        if !server_certificate_lacks(&paths.server_cert, HOST_GATEWAY_ALIAS) {
+            return Ok(());
+        }
+        warn!(
+            dir = %paths.dir.display(),
+            "the local server certificate does not cover {HOST_GATEWAY_ALIAS}; regenerating the local PKI"
+        );
+    } else if present != 0 {
+        // The state is partial: leave the error reporting to openshell-server.
         return Ok(());
     }
 
-    let bundle = generate_pki(&[])?;
+    let bundle = generate_pki(&[HOST_GATEWAY_ALIAS.to_string()])?;
     write_local_pki(&paths, &bundle)?;
 
     if store_cli_bundle {
@@ -99,6 +118,32 @@ fn ensure_local_pki_in(dir: &Path, gateway_name: &str, store_cli_bundle: bool) -
     }
 
     Ok(())
+}
+
+/// Whether the certificate at `path` parses and has no DNS name `name` in its subject
+/// alternative names. A certificate that can't be read or parsed is not reported as lacking it.
+fn server_certificate_lacks(path: &Path, name: &str) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|pem| certificate_dns_names(&pem))
+        .is_some_and(|names| !names.iter().any(|dns| dns == name))
+}
+
+/// The DNS names in the subject alternative names of the first certificate in `pem`.
+fn certificate_dns_names(pem: &[u8]) -> Option<Vec<String>> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem).ok()?;
+    let certificate = pem.parse_x509().ok()?;
+    let san = certificate.subject_alternative_name().ok()??;
+    Some(
+        san.value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some((*dns).to_string()),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 fn write_local_pki(paths: &LocalPkiPaths, bundle: &PkiBundle) -> Result<()> {
@@ -317,5 +362,68 @@ mod tests {
 
         ensure_local_pki_in(&tls_dir, "openshell", false).unwrap();
         assert!(!tls_dir.join("server/tls.crt").exists());
+    }
+
+    #[test]
+    fn server_certificate_covers_the_host_gateway_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls_dir = dir.path().join("tls");
+        ensure_local_pki_in(&tls_dir, "openshell", false).unwrap();
+
+        let pem = std::fs::read(LocalPkiPaths::resolve(&tls_dir).server_cert).unwrap();
+        let names = certificate_dns_names(&pem).expect("the server certificate has DNS names");
+        // The names OpenShell's defaults cover stay.
+        for name in [
+            HOST_GATEWAY_ALIAS,
+            "host.docker.internal",
+            "host.containers.internal",
+        ] {
+            assert!(
+                names.iter().any(|dns| dns == name),
+                "missing {name} in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_bundle_without_the_alias_is_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls_dir = dir.path().join("tls");
+        let paths = LocalPkiPaths::resolve(&tls_dir);
+
+        // A bundle as an earlier openshelld generated it: no extra server names.
+        write_local_pki(&paths, &generate_pki(&[]).unwrap()).unwrap();
+        assert!(server_certificate_lacks(
+            &paths.server_cert,
+            HOST_GATEWAY_ALIAS
+        ));
+        let old_ca = std::fs::read_to_string(&paths.ca).unwrap();
+
+        ensure_local_pki_in(&tls_dir, "openshell", false).unwrap();
+        assert!(!server_certificate_lacks(
+            &paths.server_cert,
+            HOST_GATEWAY_ALIAS
+        ));
+        assert_ne!(std::fs::read_to_string(&paths.ca).unwrap(), old_ca);
+
+        // The regenerated bundle is then left alone.
+        let new_ca = std::fs::read_to_string(&paths.ca).unwrap();
+        ensure_local_pki_in(&tls_dir, "openshell", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.ca).unwrap(), new_ca);
+    }
+
+    #[test]
+    fn an_unreadable_server_certificate_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls_dir = dir.path().join("tls");
+        let paths = LocalPkiPaths::resolve(&tls_dir);
+        write_local_pki(&paths, &generate_pki(&[]).unwrap()).unwrap();
+        std::fs::write(&paths.server_cert, "not a certificate").unwrap();
+
+        ensure_local_pki_in(&tls_dir, "openshell", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.server_cert).unwrap(),
+            "not a certificate"
+        );
     }
 }
