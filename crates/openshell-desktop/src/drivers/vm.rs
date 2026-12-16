@@ -7,7 +7,9 @@ use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServ
 use openshell_core::telemetry::TelemetryComputeDriver;
 use openshell_core::{Error, Result};
 use openshell_driver_vm::settings::{VmSettings, settings_with_environment};
-use openshell_driver_vm::{VmDriver, VmDriverConfig, validate_kernel_path};
+use openshell_driver_vm::{
+    VmDriver, VmDriverConfig, validate_kernel_path, validate_sandbox_runtime_path,
+};
 use openshell_server::config_file::OtlpConfig;
 use openshell_server::{
     ComputeDriverBuildContext, ComputeDriverConfigContext, ComputeDriverFactory,
@@ -41,7 +43,27 @@ fn detect(context: &DriverDetectionContext<'_>) -> DriverDetection {
         Ok(settings) => settings,
         Err(error) => return DriverDetection::InvalidConfig(error.to_string()),
     };
-    if let Err(reason) = validate_kernel_path(settings.kernel_path.as_deref()) {
+    check_availability(
+        settings.kernel_path.as_deref(),
+        settings.sandbox_runtime_path.as_deref(),
+    )
+}
+
+fn check_availability(
+    kernel_path: Option<&std::path::Path>,
+    sandbox_runtime_path: Option<&std::path::Path>,
+) -> DriverDetection {
+    if let Err(reason) = validate_kernel_path(kernel_path) {
+        return DriverDetection::Unavailable(reason);
+    }
+    check_sandbox_runtime(sandbox_runtime_path)
+}
+
+/// The sandbox binary and host checks that follow the kernel check. The kernel
+/// format check depends on the host architecture, so tests exercise this part
+/// without a kernel.
+fn check_sandbox_runtime(sandbox_runtime_path: Option<&std::path::Path>) -> DriverDetection {
+    if let Err(reason) = validate_sandbox_runtime_path(sandbox_runtime_path) {
         return DriverDetection::Unavailable(reason);
     }
 
@@ -202,6 +224,7 @@ impl VmFactory {
             default_image: settings.default_image,
             bootstrap_image: settings.bootstrap_image,
             kernel_path: settings.kernel_path,
+            sandbox_runtime_path: settings.sandbox_runtime_path,
             bootstrap_extraction_max_bytes: settings.bootstrap_extraction_max_bytes,
             log_level: context.gateway_log_level().to_string(),
             krun_log_level: settings.krun_log_level,
@@ -271,5 +294,18 @@ mod tests {
             };
             assert!(reason.contains("kernel_path"), "{reason}");
         }
+    }
+
+    #[test]
+    fn the_driver_is_unavailable_when_the_sandbox_binary_is_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("openshell-sandbox");
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+
+        let DriverDetection::Unavailable(reason) = check_sandbox_runtime(Some(&script)) else {
+            panic!("a non-ELF sandbox binary must make the driver unavailable");
+        };
+        assert!(reason.contains("sandbox_runtime_path"), "{reason}");
+        assert!(reason.contains("not a Linux ELF executable"), "{reason}");
     }
 }
