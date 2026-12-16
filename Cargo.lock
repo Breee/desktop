@@ -4071,7 +4071,7 @@ dependencies = [
 name = "openshell-container-runtime"
 version = "0.0.0"
 dependencies = [
- "nix 0.29.0",
+ "nix 0.31.4",
  "openshell-core",
  "openshell-sandbox-backend",
  "rustix",
@@ -4327,7 +4327,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "miette",
- "nix 0.29.0",
+ "nix 0.31.4",
  "openshell-container-runtime",
  "openshell-core",
  "openshell-crypto",
@@ -4417,7 +4417,7 @@ dependencies = [
  "libc",
  "libkrun",
  "miette",
- "nix 0.29.0",
+ "nix 0.31.4",
  "oci-client",
  "openshell-container-runtime",
  "openshell-core",
