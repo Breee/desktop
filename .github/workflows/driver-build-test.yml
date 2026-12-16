@@ -33,15 +33,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The OpenShell commit the lanes test against is the one the drivers build against: the `rev` of
-  # the OpenShell git dependencies in Cargo.toml, which hack/openshell-rev.sh reads (and ci.yml
-  # checks is the same in every workspace and lockfile). A manual run can override the commit that
-  # provides tmachine, the gateway and the conformance suite, and the commit whose published
-  # test-inputs bundle (ghcr.io/ai-openshell/openshell/test-inputs:<sha>) is reused. The bundle holds
-  # tmachine inputs, the gateway binary and the prebuilt openshell-conformance; it is published
-  # for OpenShell's Release Dev runs on main and for Branch E2E runs, and does not expire.
-  # The script checks the pins before it prints one, so this job fails on a disagreement even
-  # though ci.yml checks it too: the lanes below must never start from an inconsistent pin.
+  # Manual runs can override the tmachine and test-inputs revisions independently.
   pin:
     name: OpenShell pin
     runs-on: ubuntu-24.04
@@ -63,7 +55,11 @@ jobs:
           TEST_INPUTS_OVERRIDE: ${{ inputs.openshell-test-inputs }}
         run: |
           set -euo pipefail
-          pinned=$(./hack/openshell-rev.sh)
+          pinned=$(jq -er '.nodes[.nodes[.root].inputs.openshell].locked.rev' flake.lock)
+          if [[ ! $pinned =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid OpenShell revision in flake.lock" >&2
+            exit 1
+          fi
           echo "rev=${REV_OVERRIDE:-$pinned}" >> "$GITHUB_OUTPUT"
           echo "test-inputs=${TEST_INPUTS_OVERRIDE:-$pinned}" >> "$GITHUB_OUTPUT"
 
