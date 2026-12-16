@@ -91,8 +91,6 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -419,6 +417,12 @@ pub struct VmDriverConfig {
 
     #[serde(default)]
     pub enable_bind_mounts: bool,
+    /// Shared supervisor that replaces the per-sandbox host supervisor for
+    /// VM sandboxes (libkrun and QEMU). Set by the hosting process, never by
+    /// configuration.
+    #[serde(skip)]
+    pub shared_supervisor:
+        Option<Arc<dyn openshell_container_runtime::shared_supervisor::SharedSupervisor>>,
 }
 
 /// Redacting `Debug` so a proxy URL or credential path never reaches a log.
@@ -539,6 +543,7 @@ impl Default for VmDriverConfig {
             rootfs_tar_staging_dir: None,
             rootfs_tar_max_bytes: None,
             enable_bind_mounts: false,
+            shared_supervisor: None,
         }
     }
 }
@@ -1061,8 +1066,7 @@ fn host_control_openshell_endpoint(endpoint: &str) -> Result<(String, Option<Str
 #[derive(Debug)]
 struct VmProcess {
     child: Child,
-    supervisor: Child,
-    supervisor_liveness: Option<fs::File>,
+    supervision: crate::shared::SandboxSupervision,
     deleting: bool,
 }
 
@@ -1151,11 +1155,34 @@ fn provisioning_span(
     span
 }
 
+/// Holds the open directory descriptor for `VmDriver::socket_root` and removes
+/// the temporary socket root when the last driver clone drops.
+struct SocketRootFd {
+    fd: OwnedFd,
+    cleanup_path: Option<PathBuf>,
+}
+
+impl std::ops::Deref for SocketRootFd {
+    type Target = OwnedFd;
+
+    fn deref(&self) -> &Self::Target {
+        &self.fd
+    }
+}
+
+impl Drop for SocketRootFd {
+    fn drop(&mut self) {
+        if let Some(path) = &self.cleanup_path {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VmDriver {
     config: VmDriverConfig,
     socket_root: PathBuf,
-    socket_root_fd: Arc<OwnedFd>,
+    socket_root_fd: Arc<SocketRootFd>,
     launcher_bin: PathBuf,
     host_supervisor_command: Option<(PathBuf, Vec<String>)>,
     registry: Arc<Mutex<HashMap<String, SandboxRecord>>>,
@@ -1257,10 +1284,14 @@ impl VmDriver {
             .map_err(|err| format!("failed to allocate socket root in /tmp: {err}"))?;
 
         let (events, _) = broadcast::channel(WATCH_BUFFER);
+        let socket_root_cleanup = socket_root.clone();
         let driver = Self {
             config,
             socket_root,
-            socket_root_fd: Arc::new(socket_root_fd),
+            socket_root_fd: Arc::new(SocketRootFd {
+                fd: socket_root_fd,
+                cleanup_path: Some(socket_root_cleanup),
+            }),
             launcher_bin,
             host_supervisor_command: None,
             registry: Arc::new(Mutex::new(HashMap::new())),
@@ -1984,7 +2015,8 @@ impl VmDriver {
             None
         };
 
-        let needs_qemu = is_gpu;
+        let needs_qemu =
+            is_gpu || matches!(std::env::var("OPENSHELL_VM_BACKEND").as_deref(), Ok("qemu"));
 
         let mut plan =
             match self.build_vm_launch_plan(&sandbox.id, needs_qemu, is_gpu, gpu_bdf.clone()) {
@@ -2292,18 +2324,35 @@ impl VmDriver {
             launcher_pid = child.id().unwrap_or(0),
                 "vm driver: launcher spawned"
         );
-        let (supervisor, supervisor_liveness) = match self
-            .spawn_host_supervisor(
-                &sandbox,
-                &state_dir,
-                tls_paths.as_ref(),
-                &runtime_descriptor,
-                &launch_authentication.supervisor,
-                sandbox_owner_state,
-            )
-            .await
-        {
-            Ok(supervisor) => supervisor,
+        let supervised = match self.config.shared_supervisor.as_ref() {
+            // The shared supervisor serves the control endpoint (Unix socket
+            // for libkrun, host vsock port for QEMU).
+            Some(shared) => {
+                crate::shared::launch(
+                    shared,
+                    &sandbox,
+                    runtime_descriptor.clone(),
+                    launch_authentication.supervisor.clone(),
+                )
+                .await
+            }
+            None => {
+                self.spawn_host_supervisor(
+                    &sandbox,
+                    &state_dir,
+                    tls_paths.as_ref(),
+                    &runtime_descriptor,
+                    &launch_authentication.supervisor,
+                    sandbox_owner_state,
+                )
+                .await
+                .map(|(child, liveness)| {
+                    crate::shared::SandboxSupervision::Dedicated { child, liveness }
+                })
+            }
+        };
+        let supervision = match supervised {
+            Ok(supervision) => supervision,
             Err(error) => {
                 let _ = terminate_vm_process(&mut child).await;
                 self.lifecycle_extensions
@@ -2319,8 +2368,7 @@ impl VmDriver {
         };
         let process = Arc::new(Mutex::new(VmProcess {
             child,
-            supervisor,
-            supervisor_liveness,
+            supervision,
             deleting: false,
         }));
 
@@ -2398,7 +2446,6 @@ impl VmDriver {
             resolve_record_id(&registry, sandbox_id, sandbox_name)?
         }
         .ok_or_else(|| Status::not_found("sandbox not found"))?;
-
         let state_dir = {
             let registry = self.registry.lock().await;
             registry
@@ -2610,6 +2657,9 @@ impl VmDriver {
         let Some(record_id) = record_id else {
             return span_status.finish(Ok(DeleteSandboxResponse { deleted: false }));
         };
+        if let Some(shared) = self.config.shared_supervisor.as_deref() {
+            shared.forget(&record_id);
+        }
 
         let (state_dir, process, gpu_bdf, provisioning_task, sandbox_snapshot) = {
             let mut registry = self.registry.lock().await;
@@ -3101,18 +3151,16 @@ impl VmDriver {
         // Remove this guard once the non-GPU QEMU launch path supports
         // emitting `pcie-root-port` + `vfio-pci` for arbitrary device
         // descriptors.
-        if plan.backend == VmBackend::Qemu && !is_gpu {
-            let offending_feature = plan
+        if plan.backend == VmBackend::Qemu
+            && !is_gpu
+            && plan
                 .required_backend_features
-                .iter()
-                .find(|feature| feature.requires_qemu())
-                .map_or("(explicit QEMU backend requirement)", |feature| {
-                    feature.as_str()
-                });
-            return Err(Status::failed_precondition(format!(
-                "vm lifecycle extension required '{offending_feature}', which resolves to the QEMU backend, \
-                 but non-GPU QEMU launch is not yet supported (pending PCI device transport)"
-            )));
+                .contains(&BackendFeature::PciPassthrough)
+        {
+            return Err(Status::failed_precondition(
+                "vm lifecycle extension required 'pci_passthrough', which resolves to the QEMU backend, \
+                 but non-GPU PCI passthrough launch is not yet supported (pending PCI device transport)",
+            ));
         }
         if plan.backend != VmBackend::Qemu && is_gpu {
             return Err(Status::failed_precondition(
@@ -5069,7 +5117,7 @@ impl VmDriver {
                 match process.child.try_wait() {
                     Ok(Some(status)) => Ok(Some(("VM", status))),
                     Ok(None) => process
-                        .supervisor
+                        .supervision
                         .try_wait()
                         .map(|status| status.map(|status| ("host supervisor", status))),
                     Err(error) => Err(error),
@@ -5125,7 +5173,7 @@ impl VmDriver {
                 {
                     let mut process = process.lock().await;
                     if component == "VM" {
-                        let _ = terminate_vm_process(&mut process.supervisor).await;
+                        process.supervision.terminate_on_vm_exit().await;
                     } else {
                         let _ = terminate_vm_process(&mut process.child).await;
                     }
@@ -5271,7 +5319,10 @@ pub async fn run_image_preparation_worker(request_path: &Path) -> Result<(), Str
     let driver = VmDriver {
         config: request.config,
         socket_root: directory.clone(),
-        socket_root_fd: Arc::new(socket_root_fd),
+        socket_root_fd: Arc::new(SocketRootFd {
+            fd: socket_root_fd,
+            cleanup_path: None,
+        }),
         launcher_bin,
         host_supervisor_command: None,
         registry: Arc::new(Mutex::new(HashMap::new())),
@@ -8042,13 +8093,13 @@ const _: () = assert!(
         < STOP_CALLER_DEADLINE.as_secs()
 );
 
-async fn terminate_vm_process(child: &mut Child) -> Result<(), std::io::Error> {
+pub(crate) async fn terminate_vm_process(child: &mut Child) -> Result<(), std::io::Error> {
     terminate_vm_process_within(child, PROCESS_TERMINATION_GRACE)
         .await
         .map(|_| ())
 }
 
-async fn terminate_vm_process_within(
+pub(crate) async fn terminate_vm_process_within(
     child: &mut Child,
     grace: Duration,
 ) -> Result<ExitStatus, std::io::Error> {
@@ -8081,22 +8132,11 @@ async fn terminate_sandbox_processes_within(
     process: &mut VmProcess,
     supervisor_grace: Duration,
 ) -> Result<(), std::io::Error> {
-    let supervisor_pid = process.supervisor.id();
-    let supervisor_error = terminate_vm_process_within(&mut process.supervisor, supervisor_grace)
+    let supervisor_error = process
+        .supervision
+        .terminate_within(supervisor_grace)
         .await
-        .inspect(|status| {
-            // An orderly shutdown returns the workload's exit code, which can
-            // be nonzero even after the guest acknowledges termination.
-            if status.signal().is_some() {
-                warn!(
-                    ?supervisor_pid,
-                    %status,
-                    "VM host supervisor was terminated by a signal; guest filesystem flush was not confirmed and recent writes may be lost"
-                );
-            }
-        })
         .err();
-    process.supervisor_liveness.take();
     let vm_error = terminate_vm_process(&mut process.child).await.err();
 
     match (supervisor_error, vm_error) {
@@ -8374,7 +8414,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tonic::Code;
 
-    fn test_socket_root() -> (PathBuf, Arc<OwnedFd>) {
+    fn test_socket_root() -> (PathBuf, Arc<SocketRootFd>) {
         let dir = std::env::temp_dir().join(format!(
             "os-test-{:016x}",
             u64::from_ne_bytes(openshell_crypto::random_bytes::<8>().expect("test entropy"))
@@ -8390,7 +8430,8 @@ mod tests {
             rustix::fs::Mode::empty(),
         )
         .expect("open test socket root");
-        (dir, Arc::new(fd))
+        let cleanup_path = Some(dir.clone());
+        (dir, Arc::new(SocketRootFd { fd, cleanup_path }))
     }
 
     static ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
@@ -12719,8 +12760,10 @@ mod tests {
             record.state_dir = retry_state_dir;
             record.process = Some(Arc::new(Mutex::new(VmProcess {
                 child: spawn_exited_child(),
-                supervisor: spawn_exited_child(),
-                supervisor_liveness: None,
+                supervision: crate::shared::SandboxSupervision::Dedicated {
+                    child: spawn_exited_child(),
+                    liveness: None,
+                },
                 deleting: false,
             })));
         }
@@ -13294,8 +13337,10 @@ while :; do sleep 0.05; done"#,
 
         let mut process = VmProcess {
             child: spawn_exited_child(),
-            supervisor,
-            supervisor_liveness: Some(fs::File::from(write_end)),
+            supervision: crate::shared::SandboxSupervision::Dedicated {
+                child: supervisor,
+                liveness: Some(fs::File::from(write_end)),
+            },
             deleting: false,
         };
         terminate_sandbox_processes(&mut process).await.unwrap();
@@ -13375,8 +13420,10 @@ while :; do sleep 0.05; done"#,
 
         let mut process = VmProcess {
             child: spawn_exited_child(),
-            supervisor,
-            supervisor_liveness: Some(fs::File::from(write_end)),
+            supervision: crate::shared::SandboxSupervision::Dedicated {
+                child: supervisor,
+                liveness: Some(fs::File::from(write_end)),
+            },
             deleting: false,
         };
         let grace = Duration::from_millis(300);
@@ -13390,11 +13437,18 @@ while :; do sleep 0.05; done"#,
             elapsed >= grace,
             "the supervisor must get its full grace before the kill: {elapsed:?}"
         );
-        assert!(
-            process.supervisor.try_wait().unwrap().is_some(),
-            "the supervisor is gone once the grace has expired"
-        );
-        assert!(process.supervisor_liveness.is_none());
+        match &mut process.supervision {
+            crate::shared::SandboxSupervision::Dedicated { child, liveness } => {
+                assert!(
+                    child.try_wait().unwrap().is_some(),
+                    "the supervisor is gone once the grace has expired"
+                );
+                assert!(liveness.is_none());
+            }
+            crate::shared::SandboxSupervision::Shared { .. } => {
+                panic!("expected dedicated supervision");
+            }
+        }
         // The liveness pipe closes only after the supervisor has been dealt with.
         let closed = async {
             while !fs::read_to_string(&events).is_ok_and(|log| log.contains("eof")) {
@@ -13413,6 +13467,154 @@ while :; do sleep 0.05; done"#,
         fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_vm_stop_preserves_control_channel_and_launcher_until_guest_flush_ack_or_timeout()
+     {
+        use openshell_container_runtime::shared_supervisor::{
+            SharedControlEndpoint, SharedLaunch, SharedSupervisor, SharedSupervisorError,
+            SharedSupervisorFuture,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        #[derive(Debug)]
+        struct FlushingSharedSupervisor {
+            channel: std::sync::Mutex<Option<tokio::net::UnixStream>>,
+        }
+
+        impl SharedSupervisor for FlushingSharedSupervisor {
+            fn socket_dir(&self, _sandbox_id: &str) -> Result<PathBuf, SharedSupervisorError> {
+                Ok(PathBuf::from("/tmp"))
+            }
+
+            fn prepare_socket_dir(
+                &self,
+                _sandbox_id: &str,
+            ) -> Result<PathBuf, SharedSupervisorError> {
+                Ok(PathBuf::from("/tmp"))
+            }
+
+            fn launch(
+                &self,
+                _launch: SharedLaunch,
+                _endpoint: SharedControlEndpoint,
+            ) -> SharedSupervisorFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn withdraw(&self, _sandbox_id: &str) {
+                self.channel.lock().unwrap().take();
+            }
+
+            fn withdraw_within(
+                &self,
+                _sandbox_id: &str,
+                grace: Duration,
+            ) -> SharedSupervisorFuture<'_, bool> {
+                Box::pin(async move {
+                    let Some(mut stream) = self.channel.lock().unwrap().take() else {
+                        return Ok(true);
+                    };
+                    let confirmed = tokio::time::timeout(grace, async {
+                        stream.write_all(b"stop").await.ok()?;
+                        let mut ack = [0_u8; 3];
+                        stream.read_exact(&mut ack).await.ok()?;
+                        Some(&ack == b"ack")
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                    drop(stream);
+                    Ok(confirmed)
+                })
+            }
+
+            fn forget(&self, sandbox_id: &str) {
+                self.withdraw(sandbox_id);
+            }
+        }
+
+        // Case 1: fake guest delays flush acknowledgment, then acks before grace.
+        let (supervisor_end, mut guest_end) = tokio::net::UnixStream::pair().unwrap();
+        let supervisor: Arc<dyn SharedSupervisor> = Arc::new(FlushingSharedSupervisor {
+            channel: std::sync::Mutex::new(Some(supervisor_end)),
+        });
+        let launcher = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let launcher_pid = launcher.id().unwrap();
+        let flush_delay = Duration::from_millis(200);
+        let guest_task = tokio::spawn(async move {
+            let mut req = [0_u8; 4];
+            guest_end.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"stop");
+            tokio::time::sleep(flush_delay).await;
+            // Launcher must still be alive while the guest is flushing.
+            assert!(
+                kill(Pid::from_raw(launcher_pid.cast_signed()), None).is_ok(),
+                "VM launcher terminated before guest acknowledged flush"
+            );
+            guest_end.write_all(b"ack").await.unwrap();
+            // After ack, the control channel closes promptly.
+            let mut eof = [0_u8; 1];
+            assert_eq!(guest_end.read(&mut eof).await.unwrap(), 0);
+        });
+
+        let mut process = VmProcess {
+            child: launcher,
+            supervision: crate::shared::SandboxSupervision::Shared {
+                supervisor,
+                sandbox_id: "sb-flush-ok".to_string(),
+            },
+            deleting: false,
+        };
+        let started = std::time::Instant::now();
+        terminate_sandbox_processes_within(&mut process, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= flush_delay);
+        assert!(process.child.try_wait().unwrap().is_some());
+        guest_task.await.unwrap();
+
+        // Case 2: fake guest never acknowledges; control channel and launcher
+        // stay alive until grace expires, then both tear down.
+        let (supervisor_end, mut stalled_guest) = tokio::net::UnixStream::pair().unwrap();
+        let supervisor: Arc<dyn SharedSupervisor> = Arc::new(FlushingSharedSupervisor {
+            channel: std::sync::Mutex::new(Some(supervisor_end)),
+        });
+        let launcher = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let grace = Duration::from_millis(200);
+        let mut process = VmProcess {
+            child: launcher,
+            supervision: crate::shared::SandboxSupervision::Shared {
+                supervisor,
+                sandbox_id: "sb-flush-timeout".to_string(),
+            },
+            deleting: false,
+        };
+        let started = std::time::Instant::now();
+        terminate_sandbox_processes_within(&mut process, grace)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= grace,
+            "shared stop must keep control channel and launcher alive for grace"
+        );
+        assert!(process.child.try_wait().unwrap().is_some());
+        let mut req = [0_u8; 4];
+        stalled_guest.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"stop");
+        let mut eof = [0_u8; 1];
+        assert_eq!(stalled_guest.read(&mut eof).await.unwrap(), 0);
+    }
+
     async fn insert_test_record(
         driver: &VmDriver,
         sandbox_id: &str,
@@ -13426,8 +13628,10 @@ while :; do sleep 0.05; done"#,
         };
         let process = Arc::new(Mutex::new(VmProcess {
             child,
-            supervisor: spawn_exited_child(),
-            supervisor_liveness: None,
+            supervision: crate::shared::SandboxSupervision::Dedicated {
+                child: spawn_exited_child(),
+                liveness: None,
+            },
             deleting: false,
         }));
 

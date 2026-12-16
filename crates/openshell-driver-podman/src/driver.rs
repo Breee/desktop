@@ -146,8 +146,8 @@ impl From<PodmanApiError> for ComputeDriverError {
 /// Podman compute driver managing sandbox containers via the Podman REST API.
 #[derive(Clone)]
 pub struct PodmanComputeDriver {
-    client: PodmanClient,
-    config: PodmanComputeConfig,
+    pub(crate) client: PodmanClient,
+    pub(crate) config: PodmanComputeConfig,
     gpu_selector: Arc<CdiGpuDefaultSelector>,
     gpu_inventory_refresh: Arc<dyn Fn() -> (CdiGpuInventory, bool) + Send + Sync>,
     lifecycle_event_fences: LifecycleEventFences,
@@ -161,6 +161,8 @@ pub struct PodmanComputeDriver {
     /// artifact inside it is bind-mounted into supervisors and re-verified
     /// on every create/start.
     network_trust_staging: Option<Arc<tempfile::TempDir>>,
+    /// Validated daemon-owned root directory for Podman shared launch records.
+    shared_state_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for PodmanComputeDriver {
@@ -176,6 +178,12 @@ impl std::fmt::Debug for PodmanComputeDriver {
             )
             .finish()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PodmanControlTransport {
+    DedicatedVolume,
+    SharedBind,
 }
 
 struct ValidatedPodmanSandbox<'a> {
@@ -697,6 +705,12 @@ impl PodmanComputeDriver {
             );
         }
 
+        let shared_state_root = config
+            .shared_supervisor
+            .is_some()
+            .then(crate::shared::prepare_state_root)
+            .transpose()
+            .map_err(|error| PodmanApiError::InvalidInput(error.to_string()))?;
         let driver = Self {
             client,
             config,
@@ -708,6 +722,7 @@ impl PodmanComputeDriver {
             lifecycle_event_fences: LifecycleEventFences::default(),
             network_trust,
             network_trust_staging,
+            shared_state_root,
         };
         let reconciler = driver.clone();
         tokio::spawn(async move {
@@ -899,6 +914,107 @@ impl PodmanComputeDriver {
         Ok(identities)
     }
 
+    fn shared_state_root(&self) -> Result<PathBuf, ComputeDriverError> {
+        if let Some(root) = &self.shared_state_root {
+            return Ok(root.clone());
+        }
+        crate::shared::prepare_state_root()
+    }
+
+    fn is_shared_control_mount(
+        &self,
+        labels: &HashMap<String, String>,
+        mount: &serde_json::Value,
+    ) -> bool {
+        let Some(shared) = self.config.shared_supervisor.as_deref() else {
+            return false;
+        };
+        mount["Destination"].as_str() == Some(crate::isolation::CONTROL_ROOT)
+            && mount["RW"].as_bool() == Some(false)
+            && labels
+                .get(LABEL_SANDBOX_ID)
+                .and_then(|id| shared.socket_dir(id).ok())
+                .is_some_and(|dir| {
+                    mount["Source"].as_str() == Some(dir.display().to_string().as_str())
+                })
+    }
+
+    fn control_transport_for_container(
+        &self,
+        sandbox_id: &str,
+        inspect: &crate::client::ContainerInspect,
+    ) -> Result<PodmanControlTransport, ComputeDriverError> {
+        let labels = &inspect.config.labels;
+        let has_shared_label = labels
+            .get(crate::isolation::LABEL_SHARED_SUPERVISOR)
+            .is_some_and(|value| value == "true");
+        let control_mount = inspect.mounts.as_deref().and_then(|mounts| {
+            mounts
+                .iter()
+                .find(|mount| mount["Destination"].as_str() == Some(crate::isolation::CONTROL_ROOT))
+        });
+
+        match control_mount {
+            Some(mount) if mount["Type"].as_str() == Some("volume") => {
+                let expected = crate::isolation::control_volume_name(sandbox_id);
+                if mount["Name"].as_str() == Some(expected.as_str()) {
+                    Ok(PodmanControlTransport::DedicatedVolume)
+                } else {
+                    Err(ComputeDriverError::Precondition(
+                        "Podman sandbox control volume does not match this sandbox".into(),
+                    ))
+                }
+            }
+            Some(mount)
+                if mount["Type"].as_str() == Some("bind")
+                    && mount["RW"].as_bool() == Some(false) =>
+            {
+                if self.is_shared_control_mount(labels, mount) {
+                    Ok(PodmanControlTransport::SharedBind)
+                } else if self.config.shared_supervisor.is_none()
+                    && (has_shared_label
+                        || {
+                            #[cfg(unix)]
+                            {
+                                openshell_container_runtime::shared_supervisor::default_shared_socket_dir(
+                                sandbox_id,
+                            )
+                            .is_ok_and(|dir| {
+                                mount["Source"].as_str()
+                                    == Some(dir.display().to_string().as_str())
+                            })
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                false
+                            }
+                        })
+                {
+                    Err(ComputeDriverError::Precondition(
+                        "Podman sandbox was provisioned for shared supervision and cannot start in dedicated supervisor mode; re-enable shared supervision or recreate the sandbox".into(),
+                    ))
+                } else {
+                    Err(ComputeDriverError::Precondition(
+                        "Podman sandbox control bind mount does not match the active shared supervisor".into(),
+                    ))
+                }
+            }
+            Some(_) => Err(ComputeDriverError::Precondition(
+                "Podman sandbox has an unadmitted control mount".into(),
+            )),
+            None if has_shared_label => {
+                if self.config.shared_supervisor.is_some() {
+                    Ok(PodmanControlTransport::SharedBind)
+                } else {
+                    Err(ComputeDriverError::Precondition(
+                        "Podman sandbox was provisioned for shared supervision and cannot start in dedicated supervisor mode; re-enable shared supervision or recreate the sandbox".into(),
+                    ))
+                }
+            }
+            None => Ok(PodmanControlTransport::DedicatedVolume),
+        }
+    }
+
     /// Create a sandbox container.
     async fn admit_container_resources(&self, id: &str) -> Result<(), ComputeDriverError> {
         if self.config.allow_driver_config && !self.config.resource_admission.enabled {
@@ -1003,6 +1119,8 @@ impl PodmanComputeDriver {
                             .filter(|path| !path.is_empty())
                             .map(String::as_str)
                             == mount["Source"].as_str() => {}
+                // The driver-owned socket directory of the shared supervisor.
+                Some("bind") if self.is_shared_control_mount(labels, mount) => {}
                 _ => self
                     .config
                     .resource_admission
@@ -1035,6 +1153,9 @@ impl PodmanComputeDriver {
                 warn!(container = %entry.id, %reason, "Stopping sandbox after resource admission denial");
                 let _ = self.client.stop_container(&entry.id, 0).await;
                 if let Some(id) = entry.labels.get(LABEL_SANDBOX_ID) {
+                    if let Some(shared) = self.config.shared_supervisor.as_deref() {
+                        shared.withdraw(id);
+                    }
                     let _ = self
                         .client
                         .stop_container(&crate::isolation::supervisor_name(id), 0)
@@ -1503,26 +1624,37 @@ impl PodmanComputeDriver {
                             )
                             .await?;
                         channel_owned.store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.client
-                            .create_owned_volume(
-                                &control_volume,
-                                &sandbox.id,
-                                &sandbox.workspace,
-                                None,
-                            )
-                            .await?;
-                        control_owned.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if self.config.shared_supervisor.is_none() {
+                            self.client
+                                .create_owned_volume(
+                                    &control_volume,
+                                    &sandbox.id,
+                                    &sandbox.workspace,
+                                    None,
+                                )
+                                .await?;
+                            control_owned.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     // Supervisor-only trust reconciliation reuses the stopped
                     // workload container together with its volumes, secrets,
-                    // and workspace data. Only the supervisor is replaced.
-                    let workload_id = if let Some(existing) = existing_workload_container_id {
-                        existing.to_string()
-                    } else {
-                        let id = self.client.create_typed_container(&specs.workload).await?;
-                        created_workload = Some(id.clone());
-                        id
-                    };
+                    // and workspace data. Only the supervisor is replaced,
+                    // preserving whichever control transport the retained
+                    // workload was originally created with.
+                    let (workload_id, use_shared) =
+                        if let Some(existing) = existing_workload_container_id {
+                            let inspect = self.client.inspect_container(existing).await?;
+                            let transport =
+                                self.control_transport_for_container(&sandbox.id, &inspect)?;
+                            (
+                                existing.to_string(),
+                                transport == PodmanControlTransport::SharedBind,
+                            )
+                        } else {
+                            let id = self.client.create_typed_container(&specs.workload).await?;
+                            created_workload = Some(id.clone());
+                            (id, self.config.shared_supervisor.is_some())
+                        };
                     self.client.verify_isolation_fence(&workload_id).await?;
                     self.admit_container_resources(&workload_id).await?;
                     let child_env = podman_child_environment(sandbox, &resolved_image.environment);
@@ -1561,7 +1693,7 @@ impl PodmanComputeDriver {
                             archives.channel,
                         )
                         .await?;
-                    if let Some(control) = archives.control {
+                    if !use_shared && let Some(control) = archives.control {
                         self.client
                             .copy_to_container(
                                 &workload_id,
@@ -1574,6 +1706,26 @@ impl PodmanComputeDriver {
                         self.client
                             .copy_to_container(&workload_id, "/sandbox", archives.workspace)
                             .await?;
+                    }
+                    if use_shared && let Some(shared) = self.config.shared_supervisor.as_deref() {
+                        let state_root = self.shared_state_root()?;
+                        let launch = crate::shared::StoredLaunch {
+                            restart: archives.restart_metadata,
+                            runtime_descriptor: archives.runtime_descriptor,
+                            auth: launch_authentication.supervisor.clone(),
+                            sandbox_name: sandbox.name.clone(),
+                            main_process_spec:
+                                openshell_core::sandbox_env::MainProcessConfig::encode_driver_spec(
+                                    sandbox.spec.as_ref(),
+                                )
+                                .map_err(|error| ComputeDriverError::Message(error.to_string()))?,
+                            workdir: resolved_image.workspace_root.clone(),
+                            container_image: resolved_image.requested_image.clone(),
+                        };
+                        launch.save(&state_root, &sandbox.id)?;
+                        launch.launch(shared, &sandbox.id).await?;
+                        self.client.start_container(&workload_id).await?;
+                        return Ok::<(), ComputeDriverError>(());
                     }
                     let supervisor_id = self
                         .client
@@ -1592,6 +1744,13 @@ impl PodmanComputeDriver {
                 }
                 .await;
                 if create_result.is_err() {
+                    if let Some(shared) = self.config.shared_supervisor.as_deref() {
+                        shared.forget(&sandbox.id);
+                        crate::shared::StoredLaunch::forget(
+                            self.shared_state_root.as_deref(),
+                            &sandbox.id,
+                        );
+                    }
                     for id in [created_supervisor, created_workload].into_iter().flatten() {
                         let _ = self.client.remove_container(&id, 0).await;
                     }
@@ -1792,6 +1951,9 @@ impl PodmanComputeDriver {
     pub async fn stop_sandbox(&self, sandbox_id: &str) -> Result<(), ComputeDriverError> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let container = self.find_container(sandbox_id).await?;
+        if let Some(shared) = self.config.shared_supervisor.as_deref() {
+            shared.withdraw(sandbox_id);
+        }
         let supervisor = crate::isolation::supervisor_name(sandbox_id);
         match self
             .client
@@ -2013,6 +2175,43 @@ impl PodmanComputeDriver {
         Ok(())
     }
 
+    /// Read restart metadata for a running sandbox, returning `None` when a
+    /// dedicated supervisor container is not running so the caller restarts
+    /// both containers cleanly.
+    async fn read_running_restart_metadata(
+        &self,
+        sandbox_id: &str,
+        control_transport: PodmanControlTransport,
+    ) -> Result<Option<crate::isolation::RestartMetadata>, ComputeDriverError> {
+        if control_transport == PodmanControlTransport::SharedBind {
+            let state_root = self.shared_state_root()?;
+            return Ok(Some(
+                crate::shared::StoredLaunch::load(&state_root, sandbox_id)?.restart,
+            ));
+        }
+        let supervisor = self
+            .client
+            .inspect_container(&crate::isolation::supervisor_name(sandbox_id))
+            .await;
+        if !supervisor
+            .as_ref()
+            .is_ok_and(|inspect| inspect.state.running)
+        {
+            return Ok(None);
+        }
+        let archive = self
+            .client
+            .copy_from_container(
+                &crate::isolation::supervisor_name(sandbox_id),
+                crate::isolation::RESTART_METADATA_PATH,
+            )
+            .await?;
+        let bundle = extract_first_tar_entry(&archive).map_err(ComputeDriverError::Precondition)?;
+        Ok(Some(crate::isolation::restart_metadata_from_slice(
+            &bundle,
+        )?))
+    }
+
     /// Start a previously stopped sandbox container.
     #[tracing::instrument(
         name = "podman.start_sandbox",
@@ -2046,27 +2245,16 @@ impl PodmanComputeDriver {
             .find_container(sandbox_id)
             .await?
             .ok_or(ComputeDriverError::NotFound)?;
+        let initial_inspect = self.client.inspect_container(&container.id).await?;
+        let control_transport =
+            self.control_transport_for_container(sandbox_id, &initial_inspect)?;
         self.admit_container_resources(&container.id).await?;
         let workload_running = container.state == "running";
         if workload_running {
-            let supervisor = self
-                .client
-                .inspect_container(&crate::isolation::supervisor_name(sandbox_id))
-                .await;
-            if supervisor
-                .as_ref()
-                .is_ok_and(|inspect| inspect.state.running)
+            if let Some(metadata) = self
+                .read_running_restart_metadata(sandbox_id, control_transport)
+                .await?
             {
-                let archive = self
-                    .client
-                    .copy_from_container(
-                        &crate::isolation::supervisor_name(sandbox_id),
-                        crate::isolation::RESTART_METADATA_PATH,
-                    )
-                    .await?;
-                let bundle =
-                    extract_first_tar_entry(&archive).map_err(ComputeDriverError::Precondition)?;
-                let metadata = crate::isolation::restart_metadata_from_slice(&bundle)?;
                 if metadata.generation == generation.as_str() && encoded_authentication.is_empty() {
                     return span_status.finish(Ok(()));
                 }
@@ -2077,8 +2265,8 @@ impl PodmanComputeDriver {
                     ))));
                 }
                 // A non-empty bundle for the same generation comes from
-                // gateway startup recovery. Restart both containers so the
-                // in-memory launch session changes atomically on both sides.
+                // gateway startup recovery. Restart so the in-memory launch
+                // session changes atomically on both sides.
             }
             self.client.stop_container(&container.id, 0).await?;
             self.wait_for_container_stopped(sandbox_id, &container.id)
@@ -2093,6 +2281,7 @@ impl PodmanComputeDriver {
         // Recovery without fresh credentials and running sandboxes keep their
         // existing supervisor and bundle unchanged.
         if !workload_running
+            && control_transport == PodmanControlTransport::DedicatedVolume
             && launch_authentication.is_some()
             && let Some(durable_sandbox) = durable_sandbox
             && self.supervisor_network_trust_stale(sandbox_id).await?
@@ -2115,13 +2304,35 @@ impl PodmanComputeDriver {
         // after this API call has begun. Use the container's own transition
         // timestamp so this remains correct for remote Podman services whose
         // wall clock may differ from the gateway host.
-        let previous = self
-            .client
-            .inspect_container(&container_id)
-            .await
-            .map_err(ComputeDriverError::from)?;
+        let previous = if workload_running {
+            self.client
+                .inspect_container(&container_id)
+                .await
+                .map_err(ComputeDriverError::from)?
+        } else {
+            initial_inspect
+        };
         self.lifecycle_event_fences
             .record_previous_exit(sandbox_id, previous.state.finished_at.as_deref());
+        if control_transport == PodmanControlTransport::SharedBind {
+            let shared = self.config.shared_supervisor.as_deref().ok_or_else(|| {
+                ComputeDriverError::Precondition(
+                    "Podman sandbox was provisioned for shared supervision and cannot start in dedicated supervisor mode; re-enable shared supervision or recreate the sandbox".into(),
+                )
+            })?;
+            let state_root = self.shared_state_root()?;
+            let result = crate::shared::start_shared(
+                self,
+                shared,
+                &state_root,
+                sandbox_id,
+                &container_id,
+                &generation,
+                launch_authentication.as_ref(),
+            )
+            .await;
+            return span_status.finish(result);
+        }
         let result = async {
             let supervisor = crate::isolation::supervisor_name(sandbox_id);
             self.client
@@ -2218,6 +2429,20 @@ impl PodmanComputeDriver {
             ));
         }
 
+        if let Some(shared) = self.config.shared_supervisor.as_deref() {
+            shared.forget(sandbox_id);
+        } else {
+            #[cfg(unix)]
+            if let Ok(dir) =
+                openshell_container_runtime::shared_supervisor::default_shared_socket_dir(
+                    sandbox_id,
+                )
+                && openshell_container_runtime::shared_supervisor::validate_owned_dir(&dir).is_ok()
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        crate::shared::StoredLaunch::forget(self.shared_state_root.as_deref(), sandbox_id);
         let supervisor = crate::isolation::supervisor_name(sandbox_id);
         match self
             .client
@@ -2457,6 +2682,7 @@ impl PodmanComputeDriver {
             lifecycle_event_fences: LifecycleEventFences::default(),
             network_trust: None,
             network_trust_staging: None,
+            shared_state_root: None,
         }
     }
 }
@@ -5123,5 +5349,136 @@ mod tests {
         let artifact_mode = fs::metadata(artifact).unwrap().permissions().mode() & 0o777;
         assert_eq!(artifact_mode, 0o444, "staged artifact must be read-only");
         let _ = fs::remove_file(&source);
+    }
+
+    #[derive(Debug)]
+    struct StubSharedSupervisor {
+        root: std::path::PathBuf,
+    }
+
+    impl openshell_container_runtime::shared_supervisor::SharedSupervisor for StubSharedSupervisor {
+        fn socket_dir(
+            &self,
+            sandbox_id: &str,
+        ) -> Result<
+            std::path::PathBuf,
+            openshell_container_runtime::shared_supervisor::SharedSupervisorError,
+        > {
+            Ok(self.root.join(sandbox_id))
+        }
+
+        fn prepare_socket_dir(
+            &self,
+            sandbox_id: &str,
+        ) -> Result<
+            std::path::PathBuf,
+            openshell_container_runtime::shared_supervisor::SharedSupervisorError,
+        > {
+            Ok(self.root.join(sandbox_id))
+        }
+
+        fn launch(
+            &self,
+            _launch: openshell_container_runtime::shared_supervisor::SharedLaunch,
+            _endpoint: openshell_container_runtime::shared_supervisor::SharedControlEndpoint,
+        ) -> openshell_container_runtime::shared_supervisor::SharedSupervisorFuture<'_, ()>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn withdraw(&self, _sandbox_id: &str) {}
+
+        fn forget(&self, _sandbox_id: &str) {}
+    }
+
+    #[test]
+    fn control_transport_classification_preserves_dedicated_and_shared_workloads() {
+        let sandbox_id = "sb-1";
+        let shared_root = std::path::PathBuf::from("/tmp/os-s-1000");
+        let shared_socket_dir = shared_root.join(sandbox_id);
+
+        let shared_driver = PodmanComputeDriver::for_tests(PodmanComputeConfig {
+            shared_supervisor: Some(Arc::new(StubSharedSupervisor { root: shared_root })),
+            ..PodmanComputeConfig::default()
+        });
+        let dedicated_driver = PodmanComputeDriver::for_tests(PodmanComputeConfig::default());
+
+        let base_state = crate::client::ContainerState {
+            status: "exited".to_string(),
+            running: false,
+            exit_code: 0,
+            oom_killed: false,
+            health: None,
+            started_at: None,
+            finished_at: None,
+            startup_diagnostic: None,
+            supervisor_exit_code: None,
+        };
+        let mut base_config = crate::client::ContainerConfig::default();
+        base_config
+            .labels
+            .insert(LABEL_SANDBOX_ID.to_string(), sandbox_id.to_string());
+
+        let dedicated_volume = crate::client::ContainerInspect {
+            id: "cid-1".to_string(),
+            name: "openshell-sandbox-sb-1".to_string(),
+            state: base_state,
+            network_settings: crate::client::NetworkSettings::default(),
+            config: base_config.clone(),
+            mounts: Some(vec![serde_json::json!({
+                "Type": "volume",
+                "Name": crate::isolation::control_volume_name(sandbox_id),
+                "Destination": crate::isolation::CONTROL_ROOT,
+                "RW": false,
+            })]),
+        };
+        assert_eq!(
+            shared_driver
+                .control_transport_for_container(sandbox_id, &dedicated_volume)
+                .expect("retained dedicated workload resumes with dedicated transport"),
+            PodmanControlTransport::DedicatedVolume
+        );
+
+        let mut shared_config = base_config;
+        shared_config.labels.insert(
+            crate::isolation::LABEL_SHARED_SUPERVISOR.to_string(),
+            "true".to_string(),
+        );
+        let shared_bind = crate::client::ContainerInspect {
+            config: shared_config,
+            mounts: Some(vec![serde_json::json!({
+                "Type": "bind",
+                "Source": shared_socket_dir.display().to_string(),
+                "Destination": crate::isolation::CONTROL_ROOT,
+                "RW": false,
+            })]),
+            ..dedicated_volume.clone()
+        };
+        assert_eq!(
+            shared_driver
+                .control_transport_for_container(sandbox_id, &shared_bind)
+                .expect("shared workload resumes with shared transport"),
+            PodmanControlTransport::SharedBind
+        );
+
+        let err = dedicated_driver
+            .control_transport_for_container(sandbox_id, &shared_bind)
+            .expect_err("retained shared workload must fail cleanly in dedicated mode");
+        assert!(matches!(err, ComputeDriverError::Precondition(_)));
+        assert!(err.to_string().contains("shared supervision"));
+
+        let writable_bind = crate::client::ContainerInspect {
+            mounts: Some(vec![serde_json::json!({
+                "Type": "bind",
+                "Source": shared_socket_dir.display().to_string(),
+                "Destination": crate::isolation::CONTROL_ROOT,
+                "RW": true,
+            })]),
+            ..dedicated_volume
+        };
+        let err = shared_driver
+            .control_transport_for_container(sandbox_id, &writable_bind)
+            .expect_err("writable bind mount at control path must be rejected");
+        assert!(matches!(err, ComputeDriverError::Precondition(_)));
     }
 }
