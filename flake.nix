@@ -22,6 +22,9 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # The guest kernel the VM driver boots. It keeps its own nixpkgs so the kernel is the one
+    # that repository builds and tests.
+    sandbox-kernels.url = "github:ai-openshell/sandbox-kernels/main";
   };
 
   outputs =
@@ -29,6 +32,7 @@
       flake-utils,
       nixpkgs,
       rust-overlay,
+      sandbox-kernels,
       ...
     }:
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
@@ -94,6 +98,9 @@
         };
       in
       {
+        packages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          vm-kernel = sandbox-kernels.packages.${system}.linux-lts;
+        };
 
         devShells.default = pkgs.mkShellNoCC {
           packages = [ rustToolchain ] ++ devShellPackages;

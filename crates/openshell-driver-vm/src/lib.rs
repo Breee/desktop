@@ -14,10 +14,6 @@ compile_error!(
 #[cfg(feature = "compute-driver")]
 pub mod driver;
 #[cfg(feature = "compute-driver")]
-mod embedded_runtime;
-#[cfg(feature = "compute-driver")]
-mod ffi;
-#[cfg(feature = "compute-driver")]
 pub mod gpu;
 #[cfg(feature = "compute-driver")]
 pub mod internal_worker;
@@ -50,6 +46,6 @@ pub use lifecycle::{
 };
 #[cfg(feature = "compute-driver")]
 pub use runtime::{
-    VM_RUNTIME_DIR_ENV, VmBackend, VmLaunchConfig, VmMount, VsockPortMap, configured_runtime_dir,
-    run_vm, validate_runtime_dir,
+    VM_RUNTIME_DIR_ENV, VmBackend, VmLaunchConfig, VmMount, VsockPortMap, run_vm,
+    validate_kernel_path,
 };
