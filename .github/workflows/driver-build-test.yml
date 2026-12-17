@@ -120,8 +120,9 @@ jobs:
           cp "$bundle"/conformance/openshell-conformance-x86_64-unknown-linux-musl/* artifacts/prebuilt-conformance/
 
       # The suites run on tmachine's `binaries` installer, which installs the gateway from
-      # artifacts/binaries/<target>/openshell-gateway. openshelld takes its place: it is the
-      # gateway with the Docker and Podman drivers linked in.
+      # artifacts/binaries/<target>/openshell-gateway and the sandbox binary staged above.
+      # openshelld takes the gateway's place: it is the gateway with the Docker and Podman
+      # drivers built in, so the installer stages no driver.
       - name: Download openshelld
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -135,14 +136,6 @@ jobs:
           set -euo pipefail
           target=x86_64-unknown-linux-gnu
           install -D -m 0755 "$OPENSHELLD" "artifacts/binaries/${target}/openshell-gateway"
-          # The installer's driver role still requires a file at artifacts/drivers/<target>/
-          # openshell-driver-<driver> and copies it beside the gateway. openshelld runs the drivers
-          # in-process, so empty files meet the check; the gateway fails to launch one, which
-          # shows if it ever uses them. Drop this once the installer stops asking for the files.
-          mkdir -p "artifacts/drivers/${target}"
-          for driver in docker podman; do
-            install -m 0755 /dev/null "artifacts/drivers/${target}/openshell-driver-${driver}"
-          done
 
       - name: Upload the integration inputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -154,9 +147,8 @@ jobs:
           if-no-files-found: error
 
   # The test bundles of the driver suites in tests/suites/drivers, built once per run for the
-  # guest (x86_64 musl) with OpenShell's openshell-test-runner, as OpenShell's build-e2e-bundles
-  # job builds its own. The runner comes from OpenShell at the pinned commit and builds the suites of
-  # the repository it runs in, this one; tests/testkit here gives it testkit-ready.
+  # guest (x86_64 musl) with this repository's openshell-test-runner (nix/tmachine.nix), as
+  # OpenShell's build-e2e-bundles job builds its own. tests/testkit here gives it testkit-ready.
   build-suite-bundles:
     name: Driver suite bundles (x86_64-unknown-linux-musl)
     needs: pin
@@ -169,16 +161,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ai-openshell/openshell
-          ref: ${{ needs.pin.outputs.rev }}
-          path: .openshell
-          persist-credentials: false
-
       - uses: ./.github/actions/setup-nix
         with:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - uses: ./.github/actions/lock-openshell
+        with:
+          rev: ${{ needs.pin.outputs.rev }}
 
       - name: Build the bundles
         env:
@@ -188,11 +177,11 @@ jobs:
         run: |
           set -euo pipefail
           # Retry dependency preparation, then build once.
-          nix build --no-link ./.openshell#openshell-test-runner || nix build --no-link ./.openshell#openshell-test-runner
+          nix build --no-link .#openshell-test-runner || nix build --no-link .#openshell-test-runner
           for suite in tests/suites/drivers/*/; do
             family="${suite#tests/suites/}"
             family="${family%/}"
-            nix run ./.openshell#openshell-test-runner -- build \
+            nix run .#openshell-test-runner -- build \
               --family "$family" --out "artifacts/suite-bundles/${family//\//-}"
           done
 

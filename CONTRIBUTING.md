@@ -43,8 +43,39 @@ To move the pin, choose a tag with a published test-inputs bundle and update `op
 `flake.lock` and the updated Cargo lockfiles in the same pull request.
 
 A manual run of Driver Build and Test can override the commit (`openshell-rev`) and the bundle
-(`openshell-test-inputs`) to try another gateway, tmachine and test runner without moving the pin.
+(`openshell-test-inputs`) to try another gateway, tmachine and test runner without moving the pin:
+`.github/actions/lock-openshell` locks the flake's `openshell` input to that commit for the run.
 The driver suites still build against the pinned testkit.
+
+## tmachine environments
+
+The suites run in tmachine VMs. `nix/tmachine.nix` uses OpenShell's tmachine flake-parts module
+(`inputs.openshell.flakeModules.tmachine`; see "Using tmachine from another repository" in
+OpenShell's `tests/tmachine/README.md`) to define every environment `tests/suites/ci-matrix.yaml`
+names, from OpenShell's bases and features by name. The installer (`binaries`, which installs
+openshelld as the gateway with the drivers built in) and the testsuites are OpenShell's too. The
+module exposes the environments as `legacyPackages.<system>.tmachine-envs` and the wrappers as
+`packages.<system>.tmachine`, `openshell-test-runner` (with the guest's Rust toolchain, for building
+the driver suites' bundles), `openshell-test-runner-prebuilt` and `openshell-test-matrix`.
+
+Each environment is OpenShell's derivation, so its layers come from OpenShell's Cachix; only the
+disk is assembled locally. Keep it that way: an environment of OpenShell's that also exists here
+must have the same derivation, which you can check with
+
+```shell
+nix eval --raw .#tmachine-envs.<environment>.drvPath
+nix eval --raw github:ai-openshell/openshell/<pinned commit>#tmachine-envs.<environment>.drvPath
+```
+
+To run a suite locally, stage the inputs under `artifacts/` (or point `TMACHINE_ARTIFACTS` at them)
+as `prepare-inputs` in `driver-build-test.yml` does, then, for example:
+
+```shell
+nix run .#tmachine -- test ubuntu-docker-rootful-additional-ca none boot
+nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
+  --suite drivers/docker --environment ubuntu-docker-rootful-additional-ca \
+  --installer binaries
+```
 
 ## History
 
