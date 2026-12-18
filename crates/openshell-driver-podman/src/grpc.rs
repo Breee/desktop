@@ -21,9 +21,6 @@ use crate::PodmanComputeDriver;
 type ComputeDriverWatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send + 'static>>;
 
-// The proto handlers below call the driver's inherent methods of the same
-// name. They are written as `Self::method(self, ..)`, which resolves to the
-// inherent method, so it is clear they don't recurse into the trait.
 #[tonic::async_trait]
 impl openshell_core::compute::ComputeDriver for PodmanComputeDriver {}
 
@@ -62,7 +59,7 @@ impl ComputeDriver for PodmanComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
-        Self::validate_sandbox_create(self, &sandbox)
+        self.validate_sandbox_create(&sandbox)
             .await
             .map_err(Status::from)?;
         Ok(Response::new(ValidateSandboxCreateResponse {}))
@@ -76,7 +73,8 @@ impl ComputeDriver for PodmanComputeDriver {
         if request.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
         }
-        let sandbox = Self::get_sandbox(self, &request.sandbox_id)
+        let sandbox = self
+            .get_sandbox(&request.sandbox_id)
             .await
             .map_err(Status::from)?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;
@@ -89,7 +87,7 @@ impl ComputeDriver for PodmanComputeDriver {
         &self,
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        let sandboxes = Self::list_sandboxes(self).await.map_err(Status::from)?;
+        let sandboxes = self.list_sandboxes().await.map_err(Status::from)?;
         Ok(Response::new(ListSandboxesResponse { sandboxes }))
     }
 
@@ -101,7 +99,7 @@ impl ComputeDriver for PodmanComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
-        Box::pin(Self::create_sandbox(self, &sandbox))
+        Box::pin(self.create_sandbox(&sandbox))
             .await
             .map_err(Status::from)?;
         Ok(Response::new(CreateSandboxResponse::default()))
@@ -124,7 +122,7 @@ impl ComputeDriver for PodmanComputeDriver {
         if request.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
         }
-        Self::stop_sandbox(self, &request.sandbox_id)
+        self.stop_sandbox(&request.sandbox_id)
             .await
             .map_err(Status::from)?;
         Ok(Response::new(StopSandboxResponse {}))
@@ -138,8 +136,7 @@ impl ComputeDriver for PodmanComputeDriver {
         if request.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
         }
-        Box::pin(Self::start_sandbox(
-            self,
+        Box::pin(self.start_sandbox(
             &request.sandbox_id,
             &request.generation_id,
             &request.launch_authentication,
@@ -158,7 +155,8 @@ impl ComputeDriver for PodmanComputeDriver {
         if request.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id is required"));
         }
-        let deleted = Self::delete_sandbox(self, &request.sandbox_id)
+        let deleted = self
+            .delete_sandbox(&request.sandbox_id)
             .await
             .map_err(Status::from)?;
         Ok(Response::new(DeleteSandboxResponse { deleted }))
@@ -170,7 +168,7 @@ impl ComputeDriver for PodmanComputeDriver {
         &self,
         _request: Request<WatchSandboxesRequest>,
     ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
-        let stream = Self::watch_sandboxes(self).await.map_err(Status::from)?;
+        let stream = self.watch_sandboxes().await.map_err(Status::from)?;
         let stream = stream.map(|item| item.map_err(|err| Status::internal(err.to_string())));
         Ok(Response::new(Box::pin(stream)))
     }
@@ -226,11 +224,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-        let service = PodmanComputeDriver::for_tests(PodmanComputeConfig::default());
+        let driver = PodmanComputeDriver::for_tests(PodmanComputeConfig::default());
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .layer(openshell_otel::compute_driver_rpc_layer())
-                .add_service(ComputeDriverServer::new(service))
+                .add_service(ComputeDriverServer::new(driver))
                 .serve_with_incoming_shutdown(
                     tokio_stream::wrappers::TcpListenerStream::new(listener),
                     async {
@@ -343,7 +341,7 @@ mod tests {
         provider.shutdown().unwrap();
     }
 
-    fn test_service(socket_path: PathBuf) -> PodmanComputeDriver {
+    fn test_driver(socket_path: PathBuf) -> PodmanComputeDriver {
         let config = PodmanComputeConfig {
             socket_path: Some(socket_path),
             stop_timeout_secs: 10,
@@ -358,10 +356,10 @@ mod tests {
 
     #[tokio::test]
     async fn delete_sandbox_rejects_missing_sandbox_id() {
-        let service = test_service(unique_socket_path("missing-id"));
+        let driver = test_driver(unique_socket_path("missing-id"));
 
         let err = ComputeDriver::delete_sandbox(
-            &service,
+            &driver,
             Request::new(DeleteSandboxRequest {
                 sandbox_id: String::new(),
                 name: "demo".to_string(),
@@ -397,10 +395,10 @@ mod tests {
                 StubResponse::new(StatusCode::NO_CONTENT, ""),
             ],
         );
-        let service = test_service(socket_path.clone());
+        let driver = test_driver(socket_path.clone());
 
         let response = ComputeDriver::delete_sandbox(
-            &service,
+            &driver,
             Request::new(DeleteSandboxRequest {
                 sandbox_id: sandbox_id.to_string(),
                 name: "demo".to_string(),
