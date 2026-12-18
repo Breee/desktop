@@ -137,7 +137,6 @@ impl ComputeDriverFactory for PodmanFactory {
             driver,
             use_in_process,
             false,
-            std::convert::identity,
             serve_grpc,
         ))
     }
